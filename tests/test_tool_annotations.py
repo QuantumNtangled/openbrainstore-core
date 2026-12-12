@@ -32,7 +32,7 @@ def _server_info(tmp_path, catalog: bool) -> dict:
 
 def test_every_tool_has_a_title_and_hints(tmp_path):
     info = _server_info(tmp_path, catalog=True)
-    assert len(info["tools"]) == 13
+    assert len(info["tools"]) == 16
     for name, tool in info["tools"].items():
         ann = tool["annotations"]
         assert tool["title"] and ann and ann["title"] == tool["title"], name
@@ -53,6 +53,7 @@ def test_hints_match_what_each_tool_does(tmp_path):
     assert effect == {
         "remember": "add", "link": "add", "log_episode": "add", "propose_skill": "add",
         "update": "change", "forget": "change",
+        "approve_skill": "change", "reject_skill": "change", "retire_skill": "change",
         "recall": "read", "list_memories": "read", "graph": "read", "get_memory_schema": "read",
         "export": "read", "agent_startup": "read", "get_skill": "read",
     }

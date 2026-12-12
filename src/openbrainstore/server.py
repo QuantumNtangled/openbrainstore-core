@@ -62,7 +62,11 @@ _provider, _auth_settings = _auth_components()
 
 # No server `instructions`: when to call agent_startup is the user's call, made in their
 # own agent instructions (CLAUDE.md, AGENTS.md; see docs/specs/skill-catalog.md).
-CATALOG_TOOLS = ("agent_startup", "get_skill", "log_episode", "propose_skill")
+CATALOG_TOOLS = ("agent_startup", "get_skill", "log_episode", "propose_skill",
+                 "approve_skill", "reject_skill", "retire_skill")
+# Only agent keys the owner gave catalog:approve can use these. Full-access callers (a person's
+# own OAuth session, local stdio) never see them: people decide with `obs catalog`.
+KEY_ONLY_TOOLS = frozenset({"approve_skill", "reject_skill", "retire_skill"})
 CATALOG_OFF_MESSAGE = (
     "The skill catalog is off for this account. The server's operator can turn it on with "
     "`obs catalog enable` (or set OBS_CATALOG=all for every account); then reconnect your "
@@ -75,6 +79,8 @@ mcp = FastMCP(
     auth_server_provider=_provider,
     auth=_auth_settings,
 )
+# FastMCP takes no version, so clients would otherwise be told the MCP SDK's version.
+mcp._mcp_server.version = config.build_info()["version"]
 
 if _provider is not None:
     from starlette.requests import Request
@@ -157,6 +163,15 @@ async def contact(request):
     return JSONResponse({"ok": True})
 
 
+# Which version is running (HTTP mode). Public and cheap: name, version, and the build
+# commit when OBS_COMMIT is set. `obs --version` prints the same version locally.
+@mcp.custom_route("/api/version", methods=["GET"])
+async def api_version(request):
+    from starlette.responses import JSONResponse
+
+    return JSONResponse(config.build_info(), headers={"Cache-Control": "no-store"})
+
+
 def _current_user() -> str:
     """User identity for this request: the OAuth token subject when auth is on
     (identity-scoped tenancy per the spec), else the configured local user."""
@@ -168,6 +183,55 @@ def _current_user() -> str:
     except Exception:
         pass
     return config.user_id()
+
+
+def _caller() -> dict:
+    """Who is calling. For agent keys: the owning account plus the key, its agent
+    profile and its scopes. scopes is None for full access (OAuth user tokens, local
+    stdio). See docs/specs/agent-keys-and-profiles.md."""
+    out = {"user": config.user_id(), "key_id": "", "key_name": "", "agent": "", "scopes": None}
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+        token = get_access_token()
+    except Exception:
+        token = None
+    if token is not None:
+        if token.subject:
+            out["user"] = token.subject
+        claims = token.claims or {}
+        act = claims.get("act") or {}
+        if str(act.get("sub", "")).startswith("key:"):
+            out.update(key_id=act["sub"][4:], key_name=act.get("name") or "",
+                       agent=act.get("agent") or "", scopes=list(claims.get("obs_scopes") or []))
+    return out
+
+
+# The scope each tool needs from an agent key. Tools check it themselves
+# (_require_scope); this map hides what a key can't use from its tool list.
+TOOL_SCOPES = {
+    "recall": "memory:read", "list_memories": "memory:read", "graph": "memory:read",
+    "get_memory_schema": "memory:read", "remember": "memory:write", "update": "memory:write",
+    "link": "memory:write", "forget": "memory:delete", "export": "export",
+    "agent_startup": "catalog:read", "get_skill": "catalog:read",
+    "log_episode": "episodes:write", "propose_skill": "catalog:propose",
+    "approve_skill": "catalog:approve", "reject_skill": "catalog:approve",
+    "retire_skill": "catalog:approve",
+}
+
+
+def _require_scope(scope: str) -> dict:
+    c = _caller()
+    if c["scopes"] is not None and scope not in c["scopes"]:
+        raise ValueError(f"This agent key doesn't have the {scope} scope. The server's operator "
+                         f"can add it with `obs keys --user {c['user']} update {c['key_id']} "
+                         "--scopes ...`.")
+    return c
+
+
+def _source_label(c: dict) -> str:
+    """source_harness for a memory written over MCP: the agent key's name, so a memory
+    says which agent saved it, else "mcp"."""
+    return f"key:{c['key_name'] or c['key_id']}" if c["key_id"] else "mcp"
 
 
 def _hints(title: str, effect: str, idempotent: bool = False) -> dict:
@@ -213,9 +277,10 @@ def remember(
 
     Returns the stored memory's id and its normalized fields.
     """
+    c = _require_scope("memory:write")
     with get_backend() as backend:
         return service.remember(backend, content, type, entities, tags, kv, links,
-                                source_harness="mcp", user=_current_user())
+                                source_harness=_source_label(c), user=c["user"])
 
 
 @mcp.tool(**_hints("Update memory", "change"))
@@ -245,6 +310,7 @@ def update(
     Returns the revised memory plus a `changed` list naming what moved
     (empty if the update was a no-op).
     """
+    _require_scope("memory:write")
     with get_backend() as backend:
         return service.update(
             backend, id, content=content, type=type, entities=entities,
@@ -288,6 +354,7 @@ def recall(
     Returns results with ids, types, scores, bodies, and which lanes matched,
     plus lane instrumentation.
     """
+    _require_scope("memory:read")
     filters: dict = {}
     if type:
         filters["type"] = type
@@ -325,6 +392,7 @@ def list_memories(
 
     Returns {items, next_cursor}.
     """
+    _require_scope("memory:read")
     with get_backend() as backend:
         return service.list_memories(
             backend, cursor=cursor, limit=limit, fields=fields, user=_current_user(),
@@ -339,6 +407,7 @@ def graph() -> dict:
     between memories. Cheap by design; use it to render or reason about the
     structure of the store, then fetch bodies via recall or list_memories.
     """
+    _require_scope("memory:read")
     with get_backend() as backend:
         return service.graph(backend, user=_current_user())
 
@@ -349,6 +418,7 @@ def get_memory_schema() -> dict:
     values, known entities, tags, and per-type counts. Call this BEFORE writing
     memories and reuse existing keys/entities/tags — this keeps the vocabulary
     convergent instead of drifting."""
+    _require_scope("memory:read")
     with get_backend() as backend:
         return service.get_memory_schema(backend, user=_current_user())
 
@@ -367,6 +437,7 @@ def link(id: str, to: list[str]) -> dict:
     Returns the memory's id and its full link list. Idempotent — already-linked
     ids are kept once.
     """
+    _require_scope("memory:write")
     with get_backend() as backend:
         return service.link(backend, id, to, user=_current_user())
 
@@ -375,6 +446,7 @@ def link(id: str, to: list[str]) -> dict:
 def forget(id: str) -> dict:
     """Delete a memory by id. Projections are removed immediately; the canonical
     file is tombstoned (retained for a grace period, then purged)."""
+    _require_scope("memory:delete")
     with get_backend() as backend:
         return service.forget(backend, id, user=_current_user())
 
@@ -388,6 +460,7 @@ def export(raw: bool = False) -> dict:
     Markdown file per memory, related memories as links, index and per-entity
     pages, and your identity stripped so it's safe to share. Set raw=true for
     the full-fidelity internal dump (every version, exactly as stored)."""
+    _require_scope("export")
     return service.export(user=_current_user(), profile="raw" if raw else "okf")
 
 
@@ -418,16 +491,27 @@ def agent_startup(task: str = "", harness: str = "", model: str = "", mode: str 
             for an agent-building run that should be scored; then you must call
             log_episode when finished.
         agent: Optional agent profile to run as (e.g. "reviewer"): you get that profile's
-            role and skills.
+            role and skills. Agent keys are bound to a profile and ignore this.
         format: "markdown" (default, easiest to read) or "json" for programmatic clients.
 
     Returns the session_id (pass it to get_skill and log_episode), snapshot, guardrails,
     the index, and how-to-use instructions.
     """
+    c = _require_scope("catalog:read")
+    profile = c["agent"] if c["key_id"] else agent
     with get_backend() as backend:
         _require_catalog(backend)
-        res = catalog.startup(backend, _current_user(), task=task, harness=harness, model=model,
-                              mode=mode, agent=agent)
+        try:
+            res = catalog.startup(backend, c["user"], task=task, harness=harness, model=model,
+                                  mode=mode, agent=profile, key_id=c["key_id"])
+        except ValueError as e:
+            if not (c["key_id"] and profile and "agent profile" in str(e)):
+                raise
+            # the key's profile was retired: serve the shared skills rather than fail the agent
+            res = catalog.startup(backend, c["user"], task=task, harness=harness, model=model,
+                                  mode=mode, key_id=c["key_id"])
+            res["how_to_use"] = (f"Note: this key's agent profile {profile!r} is not live, so only "
+                                 "shared skills are shown. " + res["how_to_use"])
     return res if format == "json" else catalog.render_startup(res)
 
 
@@ -444,9 +528,11 @@ def get_skill(refs: list[str], session_id: str = "", format: str = "markdown") -
     Returns each item's full text (and lists any refs not found). Follow the guidance in
     each item; it was built from this user's verified past work.
     """
+    c = _require_scope("catalog:read")
     with get_backend() as backend:
         _require_catalog(backend)
-        res = catalog.get_skills(backend, _current_user(), refs, session_id=session_id)
+        res = catalog.get_skills(backend, c["user"], refs, session_id=session_id,
+                                 agent=c["agent"], restrict=bool(c["key_id"]))
     return res if format == "json" else catalog.render_skills(res)
 
 
@@ -466,6 +552,7 @@ def log_episode(session_id: str, outcome: str, summary: str, corrections: str = 
     The outcome is credited to the catalog item versions this session fetched.
     Episodes expire after 30 days and never count against the memory quota.
     """
+    _require_scope("episodes:write")
     with get_backend() as backend:
         _require_catalog(backend)
         return catalog.log_episode(backend, _current_user(), session_id, outcome, summary,
@@ -476,8 +563,9 @@ def propose_skill(slug: str, title: str, when_to_use: str, body: str, kind: str 
                   evidence: list[str] | None = None, session_id: str = "",
                   skills: list[str] | None = None) -> dict:
     """Propose a new catalog item, or a new version of an existing one. Proposals are
-    saved as drafts: they are never served to agents until a human reviews and
-    promotes them.
+    saved as drafts: they are never served to agents until the server's operator promotes
+    them (`obs catalog promote`), or an agent key they gave the catalog:approve scope
+    approves them with approve_skill.
 
     Args:
         slug: Item name: lowercase letters, digits and hyphens (e.g. "sepsis-sequencing").
@@ -490,12 +578,72 @@ def propose_skill(slug: str, title: str, when_to_use: str, body: str, kind: str 
         evidence: Optional episode ids that support the proposal.
         session_id: The session_id from agent_startup, if any.
         skills: Only for kind "agent" (an agent profile): the slugs of the items that agent
-            gets. Like any proposal, it changes nothing until a human promotes it.
+            gets. Like any proposal, it changes nothing until it's approved.
     """
+    c = _require_scope("catalog:propose")
     with get_backend() as backend:
         _require_catalog(backend)
-        return catalog.propose(backend, _current_user(), slug, title, when_to_use, body,
+        return catalog.propose(backend, c["user"], slug, title, when_to_use, body,
+                               actor=_by_key(c) if c["key_id"] else "",
                                kind=kind, evidence=evidence, session_id=session_id, skills=skills)
+
+
+def _require_approver() -> dict:
+    """An agent key with catalog:approve. Everyone else decides with `obs catalog`."""
+    c = _caller()
+    if not c["key_id"]:
+        raise ValueError("Approve, reject and retire catalog items with `obs catalog promote`, "
+                         "`obs catalog reject` and `obs catalog retire`. Only an agent key given "
+                         "the catalog:approve scope can do it from a tool.")
+    _require_scope("catalog:approve")
+    return c
+
+
+def _by_key(c: dict) -> str:
+    return f"key:{c['key_name'] or c['key_id']}"
+
+
+def approve_skill(slug: str, version: int | None = None) -> dict:
+    """Approve a catalog item's draft so agents are given it: the latest draft, or the
+    given version. The version it replaces is kept for sessions pinned to it. Recorded in
+    the item's history under this key's name. Works only for an agent key whose owner gave
+    it the catalog:approve scope.
+
+    Args:
+        slug: The item's name, as in propose_skill.
+        version: The version to approve. Default: the latest draft.
+    """
+    c = _require_approver()
+    with get_backend() as backend:
+        _require_catalog(backend)
+        return catalog.promote_version(backend, c["user"], slug, version, by=_by_key(c))
+
+
+def reject_skill(slug: str, version: int | None = None) -> dict:
+    """Decline a catalog item's draft: the latest draft, or the given version. It stays in
+    the item's history and is never served. Needs the catalog:approve scope.
+
+    Args:
+        slug: The item's name.
+        version: The draft to decline. Default: the latest draft.
+    """
+    c = _require_approver()
+    with get_backend() as backend:
+        _require_catalog(backend)
+        return catalog.reject(backend, c["user"], slug, version, by=_by_key(c))
+
+
+def retire_skill(slug: str) -> dict:
+    """Stop serving a catalog item's approved version. Its history is kept, and it can be
+    approved again later. Needs the catalog:approve scope.
+
+    Args:
+        slug: The item's name.
+    """
+    c = _require_approver()
+    with get_backend() as backend:
+        _require_catalog(backend)
+        return catalog.retire(backend, c["user"], slug, by=_by_key(c))
 
 
 if config.catalog_enabled():
@@ -507,37 +655,51 @@ if config.catalog_enabled():
     mcp.tool(structured_output=False, **_hints("Get catalog items", "read"))(get_skill)
     mcp.tool(**_hints("Log agent episode", "add"))(log_episode)
     mcp.tool(**_hints("Propose catalog item", "add"))(propose_skill)
+    mcp.tool(**_hints("Approve catalog item", "change", idempotent=True))(approve_skill)
+    mcp.tool(**_hints("Reject catalog draft", "change", idempotent=True))(reject_skill)
+    mcp.tool(**_hints("Retire catalog item", "change"))(retire_skill)
 
-if config.catalog_mode() == "optin":
-    # In opt-in mode, accounts that haven't turned the catalog on don't see its tools.
-    # Short per-user cache, because clients list tools often and the answer changes
-    # only when the operator flips the switch.
-    import time as _time
+# Per-caller tool list. Agent keys see only the tools their scopes allow
+# (docs/specs/agent-keys-and-profiles.md), full-access callers never see the key-only
+# tools, and in opt-in catalog mode accounts that haven't turned the catalog on don't
+# see its tools.
+import time as _time
 
-    import anyio
+import anyio
 
-    _all_tools = mcp.list_tools
-    _visible_cache: dict[str, tuple[float, bool]] = {}
+_all_tools = mcp.list_tools
+# Short per-user cache, because clients list tools often and the answer changes only
+# when the operator flips the switch.
+_visible_cache: dict[str, tuple[float, bool]] = {}
 
-    def _catalog_on_for(user: str) -> bool:
-        hit = _visible_cache.get(user)
-        if hit and _time.monotonic() - hit[0] < 30:
-            return hit[1]
-        try:
-            with get_backend() as backend:
-                on = catalog.account_enabled(backend, user)
-        except Exception:
-            on = False
-        _visible_cache[user] = (_time.monotonic(), on)
-        return on
 
-    async def _list_tools_for_caller():
-        tools = await _all_tools()
-        if not await anyio.to_thread.run_sync(_catalog_on_for, _current_user()):
-            tools = [t for t in tools if t.name not in CATALOG_TOOLS]
-        return tools
+def _catalog_on_for(user: str) -> bool:
+    hit = _visible_cache.get(user)
+    if hit and _time.monotonic() - hit[0] < 30:
+        return hit[1]
+    try:
+        with get_backend() as backend:
+            on = catalog.account_enabled(backend, user)
+    except Exception:
+        on = False
+    _visible_cache[user] = (_time.monotonic(), on)
+    return on
 
-    mcp._mcp_server.list_tools()(_list_tools_for_caller)
+
+async def _list_tools_for_caller():
+    tools = await _all_tools()
+    c = _caller()
+    if c["scopes"] is not None:
+        tools = [t for t in tools if TOOL_SCOPES.get(t.name) in (None, *c["scopes"])]
+    else:
+        tools = [t for t in tools if t.name not in KEY_ONLY_TOOLS]
+    if (config.catalog_mode() == "optin" and any(t.name in CATALOG_TOOLS for t in tools)
+            and not await anyio.to_thread.run_sync(_catalog_on_for, c["user"])):
+        tools = [t for t in tools if t.name not in CATALOG_TOOLS]
+    return tools
+
+
+mcp._mcp_server.list_tools()(_list_tools_for_caller)
 
 
 def main(http: bool = False, host: str = "127.0.0.1", port: int = 8787) -> None:

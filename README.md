@@ -46,8 +46,16 @@ With `OBS_CATALOG` set, a **skill catalog** adds `agent_startup` · `get_skill` 
 checklists, guardrails, agent profiles) that any MCP client loads by reference.
 Agents can only *propose* items as drafts; a human promotes them with
 `obs catalog promote`. A review pipeline you run yourself (a score check on held-out
-tasks, say) approves the same way, through the CLI or `catalog.promote_version` in Python;
-no MCP tool approves anything. See [docs/specs/skill-catalog.md](docs/specs/skill-catalog.md).
+tasks, say) approves the same way, through the CLI or `catalog.promote_version` in Python,
+or over MCP with an agent key you gave `catalog:approve`. See
+[docs/specs/skill-catalog.md](docs/specs/skill-catalog.md).
+
+**Agent keys** (`obs keys create`) give headless agents — CI jobs, scheduled agents,
+LangGraph graphs — a credential of their own on an OAuth server: a bearer token scoped to
+what that agent may do (read memory, write it, propose skills, …), optionally bound to an
+**agent profile** so it gets that role's skills automatically. Keys expire, can be
+changed or revoked at any time, and only a hash is stored. See
+[docs/specs/agent-keys-and-profiles.md](docs/specs/agent-keys-and-profiles.md).
 
 The tool schema is the contract — everything works from the tool descriptions
 alone, because the server doesn't control the calling client. Every tool declares

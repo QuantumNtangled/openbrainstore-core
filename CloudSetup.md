@@ -101,6 +101,24 @@ If your GitHub login isn't in `OBS_GITHUB_ALLOWED_USERS`, the sign-in
 completes but you'll get a 403 — add it to `.env` and
 `docker compose up -d` again.
 
+## 7. Optional: agent keys for headless agents
+
+A CI job or scheduled agent can't sign in through a browser. Give it an agent
+key instead: a bearer token that acts for your account with only the scopes
+you choose ([`docs/specs/agent-keys-and-profiles.md`](docs/specs/agent-keys-and-profiles.md)).
+Keys act for an account, which on this server is `gh_<your GitHub user id>`:
+
+```bash
+curl -s https://api.github.com/users/<your-github-username> | grep '"id"'   # e.g. "id": 1234567
+docker compose exec app obs keys --user gh_1234567 create --name "nightly digest" --days 90
+```
+
+The full key is printed once; store it in the agent's secret store. The agent
+sends it as `Authorization: Bearer obs_sk_…` to `https://<your-domain>/mcp`.
+`obs keys … list`, `update <id>` (name, profile, scopes) and `revoke <id>`
+manage it later. Add `--agent <profile>` to bind a key to an agent profile in
+the skill catalog, so it gets that role's skills automatically.
+
 ---
 
 ## Harden: enable row-level security

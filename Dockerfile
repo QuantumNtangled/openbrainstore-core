@@ -27,6 +27,12 @@ RUN useradd --create-home --uid 10001 obs \
     && chown -R obs:obs /home/obs/.openbrainstore /opt/obs
 USER obs
 
+# The commit this image was built from (publish.yml passes github.sha), served by
+# /api/version. Declared last so a new commit only changes this layer, not the cached
+# pip install and model download above.
+ARG OBS_COMMIT=""
+ENV OBS_COMMIT=${OBS_COMMIT}
+
 EXPOSE 8787
 
 # host 0.0.0.0 so the container is reachable; put a TLS-terminating proxy
