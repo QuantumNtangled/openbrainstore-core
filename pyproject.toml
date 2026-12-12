@@ -4,11 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openbrainstore"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Local OKF Memory Service - harness-agnostic long-term agent memory (MCP server, local edition)"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.10.0,<2",
+    # >=1.28: AccessToken carries `subject` (the tenant) and `claims` (agent keys);
+    # older releases drop both silently.
+    "mcp>=1.28.0,<2",
     "PyYAML>=6.0",
     "python-ulid>=2.0",
 ]
@@ -26,11 +28,15 @@ vector = [
 ]
 dev = [
     "pytest>=8.0",
+    "httpx>=0.27",  # tests import it directly; don't rely on mcp's transitive dep
     "moto[s3]>=5.0",
 ]
 
 [project.scripts]
 obs = "openbrainstore.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "openbrainstore.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -7,7 +7,10 @@ Flow: client hits /authorize -> we stash the request and bounce to GitHub ->
 /github/callback verifies the human is allowlisted -> we mint our own code ->
 client swaps it at /token for our access/refresh tokens -> SDK middleware
 validates those tokens on every /mcp request. Memory user_id = token subject
-(gh_<github-id>), finally implementing identity-scoped tenancy for real."""
+(gh_<github-id>), finally implementing identity-scoped tenancy for real.
+
+Headless agents use agent keys (obs_sk_..., auth/agent_keys.py) as bearer tokens
+instead; load_access_token resolves them to the owning account."""
 
 import secrets
 import time
@@ -42,6 +45,7 @@ class GitHubOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
         self.storage = storage
         self.issuer_url = issuer_url.rstrip("/")
         self.allowed_users = allowed_users
+        self._keys = None  # agent key store, opened on first key use
 
     @property
     def callback_uri(self) -> str:
@@ -130,10 +134,31 @@ class GitHubOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
 
     # ---- access ----
     async def load_access_token(self, token: str) -> AccessToken | None:
+        if token.startswith("obs_sk_"):
+            return self._load_agent_key(token)
         data = self.storage.get_token(token, "access")
         if data is None:
             return None
         return AccessToken.model_validate({**data, "token": token})
+
+    def _load_agent_key(self, token: str) -> AccessToken | None:
+        """Agent keys (docs/specs/agent-keys-and-profiles.md): the subject is the owning
+        account; the acting key, its agent profile and its fine-grained scopes ride in
+        claims. scopes=["memory"] satisfies the MCP layer's required scope; tools enforce
+        the obs_scopes themselves."""
+        if self._keys is None:
+            from .agent_keys import get_key_store
+            self._keys = get_key_store()
+        rec = self._keys.verify(token)
+        if rec is None:
+            return None
+        self._keys.touch(rec.id)
+        return AccessToken(
+            token=token, client_id=f"key:{rec.id}", scopes=list(DEFAULT_SCOPES),
+            expires_at=int(rec.expires_at), subject=rec.user_id,
+            claims={"act": {"sub": f"key:{rec.id}", "agent": rec.agent, "name": rec.name},
+                    "obs_scopes": list(rec.scopes)},
+        )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         self.storage.delete_token(token.token)

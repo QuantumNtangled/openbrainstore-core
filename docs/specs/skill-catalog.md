@@ -9,8 +9,10 @@ curated, versioned skills, procedures, guardrails and checklists that any MCP cl
 load. A strong model (or a person) distills the guidance once; every agent, including much
 cheaper ones, loads the parts that apply to its task.
 
-Agents can **propose** catalog items, but only a human can **promote** one. The catalog is
-effectively a remote system prompt, so this keeps it from being poisoned.
+Agents can **propose** catalog items, but only a human can **promote** one, or an agent key
+the server's operator explicitly gave `catalog:approve`
+([agent-keys-and-profiles.md](agent-keys-and-profiles.md)). The catalog is effectively a
+remote system prompt, so this keeps it from being poisoned.
 
 ## Concepts
 
@@ -84,14 +86,15 @@ the catalog is your choice, made in your own agent instructions. A starting poin
 
 Every tool declares a title and annotations. `agent_startup` and `get_skill` are marked
 read-only: they change no item or memory and only record usage. `propose_skill` and
-`log_episode` only add.
+`log_episode` only add. `approve_skill`, `reject_skill` and `retire_skill` change, and only
+agent keys with `catalog:approve` see them (below).
 
 **`agent_startup(task="", harness="", model="", mode="ground", agent="", format="markdown")`**
 returns the session id, inlined guardrails (bodies up to 1,200 characters, at most 5), the
 index of promoted items by reference only, and how-to-use notes. The index is capped at
 `OBS_CATALOG_INDEX_CAP` entries (default 40); above the cap, entries are ranked by term
 overlap with `task`, then by usage. With `agent`, the profile's role and assigned skills
-are included.
+are included. An agent key bound to a profile always gets that profile and ignores `agent`.
 
 **`get_skill(refs, session_id="", format="markdown")`** returns the full text of 1-10 refs.
 An exact ref resolves if that version is promoted or retired (so pinned sessions keep
@@ -104,13 +107,20 @@ optimize-mode run went. The outcome is credited to the versions that session fet
 **`propose_skill(slug, title, when_to_use, body, kind="skill", evidence=None, session_id="", skills=None)`**
 saves the next version of an item as a **draft**. `skills` is only for kind `agent`: an agent
 profile's skill list, so a pipeline can propose the profile it wants measured. Agents can
-never promote, retire or delete.
+never promote, retire or delete, except through the key-only tools below.
+
+**`approve_skill(slug, version=None)`**, **`reject_skill(slug, version=None)`**,
+**`retire_skill(slug)`** promote the latest draft (or the given version), decline a draft, or
+stop serving the live version. They exist only for agent keys given the `catalog:approve`
+scope; full-access callers (OAuth sessions, local stdio) don't see them and are refused if
+they call one, because people decide with `obs catalog`. Each decision is recorded in the
+item's history as `key:<key name>`.
 
 Agent-facing tools return Markdown by default (`format="json"` for programmatic clients):
 models follow guidance delivered as plain Markdown documents far more reliably than the
 same text escaped inside JSON.
 
-## Governance (human-only, CLI)
+## Governance (CLI)
 
 ```
 obs catalog import <dir> [--draft]         INDEX.md + one Markdown file per item; promoted unless --draft
@@ -134,9 +144,9 @@ item can make agents apply it where it doesn't belong.
 A review pipeline you run yourself, such as a score check on held-out tasks, decides the
 same way: it runs these commands, or calls `catalog.promote_version`, `catalog.reject` and
 `catalog.retire` from Python with `by=` naming the pipeline, so the item's history records
-who decided. There is deliberately no MCP tool for approving. Core has no agent keys to say
-which callers may approve, so such a tool would let any connected agent approve its own
-proposals.
+who decided. A pipeline that runs elsewhere and connects over MCP can use an agent key with
+`catalog:approve` and the key-only tools above instead. No other caller can approve over
+MCP: an approve tool open to every connected agent would let it approve its own proposals.
 
 ## Limits
 

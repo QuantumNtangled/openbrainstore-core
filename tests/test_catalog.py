@@ -195,7 +195,8 @@ def test_tools_registered_only_with_flag(tmp_path, monkeypatch):
     base = {"OBS_DATA_DIR": str(tmp_path), "OBS_BACKEND": "sqlite"}
     off = _tool_names(base)
     on = _tool_names({**base, "OBS_CATALOG": "1"})
-    catalog_tools = {"agent_startup", "get_skill", "log_episode", "propose_skill"}
+    catalog_tools = {"agent_startup", "get_skill", "log_episode", "propose_skill",
+                     "approve_skill", "reject_skill", "retire_skill"}   # the last three are key-only
     assert not (off & catalog_tools)
     assert on - off == catalog_tools
 

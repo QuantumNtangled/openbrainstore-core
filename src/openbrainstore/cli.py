@@ -6,6 +6,7 @@
     obs schema | stats | export | reindex | embed | purge
     obs forget mem_...
     obs catalog import <dir> | list | show <ref> | promote | reject | retire <slug> | stats | episodes | enable | disable
+    obs keys create --name N [--agent SLUG] [--days 90] [--scopes a,b] | list | update <id> | revoke <id>
 
 Backend selection: OBS_BACKEND=sqlite (default) or postgres (OBS_PG_DSN).
 """
@@ -14,7 +15,7 @@ import argparse
 import json
 import sys
 
-from . import config, embeddings, service, store
+from . import __version__, config, embeddings, service, store
 from .backends import get_backend
 from .recall import recall as run_recall
 
@@ -64,8 +65,46 @@ def _catalog(args) -> None:
             _print(catalog.episodes(backend, user, limit=args.limit))
 
 
+def _require_live_profile(user: str, agent: str) -> None:
+    """A key can only be bound to an agent profile that is live (promoted)."""
+    from . import catalog
+
+    if not config.catalog_enabled():
+        raise SystemExit("agent profiles need the skill catalog (set OBS_CATALOG)")
+    with get_backend() as backend:
+        live = catalog._profiles(catalog._promoted(catalog._db(backend, user), user))
+    if agent not in live:
+        raise SystemExit(f"no live agent profile named {agent!r} for {user} "
+                         "(see `obs catalog list --status promoted`)")
+
+
+def _keys(args) -> None:
+    from .auth.agent_keys import get_key_store
+
+    store_, user = get_key_store(), args.user or config.user_id()
+    if args.keys_cmd == "create":
+        if args.agent:
+            _require_live_profile(user, args.agent)
+        rec, full = store_.create(user, args.name, agent=args.agent, scopes=_csv(args.scopes),
+                                  days=args.days, created_via="cli")
+        _print({"key": full, "record": rec.public(), "note": "Shown once. Store it now."})
+    elif args.keys_cmd == "list":
+        _print([k.public() for k in store_.list(user)])
+    elif args.keys_cmd == "update":
+        current = store_.get(user, args.id)
+        if args.agent and current is not None and args.agent != current.agent:
+            # a new binding must be live; keeping a retired one is allowed (renaming such a key)
+            _require_live_profile(user, args.agent)
+        rec, changed = store_.update(user, args.id, name=args.name, agent=args.agent,
+                                     scopes=_csv(args.scopes), via="cli")
+        _print({"record": rec.public(), "changed": changed})
+    elif args.keys_cmd == "revoke":
+        _print({"revoked": store_.revoke(user, args.id)})
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="obs", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"obs {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("serve", help="run the MCP server (stdio by default)")
@@ -142,10 +181,35 @@ def main(argv: list[str] | None = None) -> None:
     pc = cat_sub.add_parser("episodes", help="recent agent-building episodes")
     pc.add_argument("--limit", type=int, default=20)
 
+    p = sub.add_parser("keys", help="manage agent API keys for headless agents (HTTP mode with OAuth)")
+    p.add_argument("--user", default=None,
+                   help="account to act on, e.g. gh_<GitHub user id> on an OAuth server (default: OBS_USER)")
+    key_sub = p.add_subparsers(dest="keys_cmd", required=True)
+    pk = key_sub.add_parser("create", help="create a key; the full key is printed once")
+    pk.add_argument("--name", required=True)
+    pk.add_argument("--agent", default="", help="agent profile slug to bind (optional)")
+    pk.add_argument("--days", type=int, default=90, choices=[30, 90, 365])
+    pk.add_argument("--scopes", default=None, help="comma-separated (default: the standard set)")
+    key_sub.add_parser("list", help="list keys (never shows secrets)")
+    pk = key_sub.add_parser("update", help="change an active key's name, profile or scopes")
+    pk.add_argument("id")
+    pk.add_argument("--name", default=None)
+    pk.add_argument("--agent", default=None, help='agent profile slug to bind ("" unbinds)')
+    pk.add_argument("--scopes", default=None, help="comma-separated; replaces the current set")
+    pk = key_sub.add_parser("revoke", help="revoke a key by id")
+    pk.add_argument("id")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "catalog":
         _catalog(args)
+        return
+
+    if args.cmd == "keys":
+        try:
+            _keys(args)
+        except ValueError as e:
+            raise SystemExit(str(e))
         return
 
     if args.cmd == "serve":

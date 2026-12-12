@@ -17,6 +17,14 @@ TOMBSTONE_RETAIN_DAYS = 30
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"  # 384-dim, ONNX via fastembed, CPU
 
 
+def build_info() -> dict:
+    """What this server is: the package version, plus the commit it was built from when
+    OBS_COMMIT is set (e.g. as a Docker build arg). A plain checkout has none."""
+    from . import __version__
+    return {"name": "openbrainstore", "version": __version__,
+            "commit": os.environ.get("OBS_COMMIT", "").strip() or None}
+
+
 def model_dir():
     """Stable model cache shared by CLI, MCP server, and tests — deliberately
     NOT under data_dir(), so scratch/test data dirs don't trigger re-downloads."""
